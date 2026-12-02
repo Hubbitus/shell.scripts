@@ -30,12 +30,15 @@ Usage:
                           terminal width, else 120).
   -i, --indent N          Indentation width (default: 2).
   -u, --unpack-strings    Recursively parse string values that contain JSON.
+  -c, --color STYLE       Colorize output with Pygments; STYLE is a Pygments
+                          style name (default: friendly), "no" disables colors.
   -h, --help              Show this help.
   -V, --version           Show version.
 
 Examples:
   cat file.json | json-format-redability
-  json-format-redability payload.json | pygmentize -O style=paraiso-dark
+  json-format-redability payload.json --color paraiso-dark
+  json-format-redability --color no payload.json | jq .
   kafka-console-consumer ... | json-format-redability --unpack-strings -w 200
 """
 import argparse
@@ -44,8 +47,10 @@ import os
 import shutil
 import sys
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 DEFAULT_WIDTH = 120
+DEFAULT_COLOR = "friendly"
+COLOR_DISABLED = {"no", "none", "off", "false", "0"}
 
 
 def unpack(v):
@@ -361,6 +366,42 @@ def resolve_width(raw):
     return shutil.get_terminal_size((DEFAULT_WIDTH, 24)).columns
 
 
+def resolve_color(raw):
+    if raw.strip().lower() in COLOR_DISABLED:
+        return None
+    name = raw.strip()
+    try:
+        from pygments.styles import get_all_styles, get_style_by_name
+        from pygments.util import ClassNotFound
+    except ImportError:
+        print("json-format-redability: Pygments is not installed, colors are disabled", file=sys.stderr)
+        return None
+    try:
+        get_style_by_name(name)
+    except ClassNotFound:
+        styles = ", ".join(sorted(get_all_styles()))
+        raise ValueError(f"unknown Pygments style: {name}; available: {styles}")
+    return name
+
+
+def make_colorizer(style):
+    if style is None:
+        return lambda text: text + "\n"
+    from pygments import highlight
+    from pygments.formatters import Terminal256Formatter, TerminalTrueColorFormatter
+    from pygments.lexers import JsonLexer
+    if os.environ.get("COLORTERM", "").lower() in ("truecolor", "24bit"):
+        formatter = TerminalTrueColorFormatter(style=style)
+    else:
+        formatter = Terminal256Formatter(style=style)
+    lexer = JsonLexer()
+
+    def colorize(text):
+        return highlight(text, lexer, formatter).rstrip("\n") + "\n"
+
+    return colorize
+
+
 def parse_args(argv):
     ap = argparse.ArgumentParser(
         prog="json-format-redability",
@@ -372,6 +413,8 @@ def parse_args(argv):
     ap.add_argument("-i", "--indent", type=int, default=2, help="indentation width (default: 2)")
     ap.add_argument("-u", "--unpack-strings", action="store_true",
                     help="recursively parse string values that contain valid JSON")
+    ap.add_argument("-c", "--color", default=DEFAULT_COLOR, metavar="STYLE",
+                    help=f"Pygments style name, or 'no' to disable (default: {DEFAULT_COLOR})")
     ap.add_argument("-V", "--version", action="version", version=f"%(prog)s {VERSION}")
     ap.add_argument("file", nargs="*", help="JSON file(s); '-' or omitted means stdin")
     args = ap.parse_args(argv)
@@ -379,10 +422,14 @@ def parse_args(argv):
         ap.error("--indent must be >= 0")
     if args.width is not None and args.width <= 0:
         ap.error("--width must be > 0")
+    try:
+        args.color = resolve_color(args.color)
+    except ValueError as e:
+        ap.error(str(e))
     return args
 
 
-def format_stream(src, args, width, out):
+def format_stream(src, args, width, emit):
     text = src.read()
     dec = json.JSONDecoder()
     i, n = 0, len(text)
@@ -394,23 +441,25 @@ def format_stream(src, args, width, out):
         obj, end = dec.raw_decode(text, i)
         if args.unpack_strings:
             obj = unpack(obj)
-        out.write(fmt(obj, args.indent, width) + "\n")
+        emit(fmt(obj, args.indent, width))
         i = end
 
 
 def main(argv=None):
     args = parse_args(argv)
     width = resolve_width(args.width)
+    colorize = make_colorizer(args.color)
     files = args.file or ["-"]
     out = sys.stdout
+    emit = lambda text: out.write(colorize(text))
     try:
         for name in files:
             if name == "-":
-                format_stream(sys.stdin, args, width, out)
+                format_stream(sys.stdin, args, width, emit)
             else:
                 try:
                     with open(name, encoding="utf-8") as src:
-                        format_stream(src, args, width, out)
+                        format_stream(src, args, width, emit)
                 except OSError as e:
                     print(f"json-format-redability: {name}: {e}", file=sys.stderr)
                     return 1
